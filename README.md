@@ -217,6 +217,26 @@ Supabase Cron (pg_cron)
 
 ---
 
+## Agenda Reminders (`agenda-alerts/`)
+
+A separate agenda app exists as one HTML file that people get by email. That file is not in this repository. It keeps its data in the browser.
+
+A browser cannot deliver Web Push to a local file. Thus the page in `agenda-alerts/` receives the reminders for that file. It uses this Supabase project, but it does not use the 168 Hours tables, prompts, or service worker.
+
+| Part | Location |
+|---|---|
+| Receiver page and service worker | `agenda-alerts/index.html`, `agenda-alerts/sw.js` |
+| Edge Function `agenda-push` (`verify_jwt` = false) | `agenda-alerts/server/index.ts` |
+| Tables `agenda_*` and two cron jobs | `agenda-alerts/server/setup.sql` |
+
+The Agenda file makes two random keys. The first key identifies the file, and the server stores only its SHA-256 hash. The second key encrypts the name and text of each reminder (AES-GCM). The second key is only in the Agenda file and on the devices that receive reminders. Never send it to the server.
+
+The server gets the time of each reminder for the next 90 days and the encrypted text. It does not get the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
+
+**To use a different Supabase project or site:** run `setup.sql`, deploy `agenda-push`, and put the page files on a site. Then enter both addresses in the Agenda file, in Settings, under "Use your own server". The function makes its own push keys.
+
+---
+
 ## Design System
 
 All visual tokens are CSS custom properties on `:root`:
