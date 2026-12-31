@@ -223,19 +223,13 @@ A browser cannot deliver Web Push to a local file. Thus the page in `agenda-aler
 |---|---|
 | Receiver page and service worker | `agenda-alerts/index.html`, `agenda-alerts/sw.js` |
 | Edge Function `agenda-push` (`verify_jwt` = false) | `agenda-alerts/server/index.ts` |
-| Tables `agenda_*` and two cron jobs | `agenda-alerts/server/schema.sql` |
+| Tables `agenda_*` and two cron jobs | `agenda-alerts/server/setup.sql` |
 
 The Agenda file makes two random keys. The first key identifies the file, and the server stores only its SHA-256 hash. The second key encrypts the name and text of each reminder (AES-GCM). The second key is only in the Agenda file and on the devices that receive reminders. Never send it to the server.
 
 The server gets the time of each reminder for the next 90 days and the encrypted text. It does not get the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
 
-**To move to a different Supabase project or site:**
-
-1. Run `schema.sql` in the new project, after you change the URL in it.
-2. Add `vapid_keys`, `vapid_subject`, and `cron_secret` to `app_config` in the new project.
-3. Deploy `agenda-push` with `verify_jwt` = false.
-4. Change `API` and `VAPID` in `agenda-alerts/index.html`.
-5. Change the two addresses in `ALERTS` at the top of the script in the Agenda file.
+**To use a different Supabase project or site:** run `setup.sql`, deploy `agenda-push`, and put the page files on a site. Then enter both addresses in the Agenda file, in Settings, under "Use your own server". The function makes its own push keys.
 
 ---
 

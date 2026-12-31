@@ -1,12 +1,25 @@
--- Closed-tab reminders for the Agenda file. Separate from the 168 Hours tables.
+-- Setup for the closed-tab reminders of the Agenda file.
+-- Run all of this file one time in the Supabase SQL Editor. You can run it again without damage.
 -- Only the service role can use these tables and functions (RLS on, no policies).
-create table public.agenda_channels (
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+
+-- Private settings. The function adds its push keys and its own address here at the first call.
+create table if not exists public.app_config (key text primary key, value text not null);
+alter table public.app_config enable row level security;
+revoke all on public.app_config from anon, authenticated;
+grant select, insert on public.app_config to service_role;
+insert into public.app_config (key, value)
+values ('cron_secret', gen_random_uuid()::text || gen_random_uuid()::text)
+on conflict (key) do nothing;
+
+create table if not exists public.agenda_channels (
   key_hash     text primary key,               -- SHA-256 of the secret key in the Agenda file
   created_at   timestamptz not null default now(),
   seen_at      timestamptz not null default now(),
   last_test_at timestamptz
 );
-create table public.agenda_devices (
+create table if not exists public.agenda_devices (
   id           uuid primary key default gen_random_uuid(),
   key_hash     text not null references public.agenda_channels on delete cascade,
   endpoint     text not null,
@@ -16,7 +29,7 @@ create table public.agenda_devices (
   created_at   timestamptz not null default now(),
   unique (key_hash, endpoint)
 );
-create table public.agenda_reminders (
+create table if not exists public.agenda_reminders (
   key_hash     text not null references public.agenda_channels on delete cascade,
   id           text not null,
   fire_at      timestamptz not null,
@@ -25,15 +38,16 @@ create table public.agenda_reminders (
   attempts     smallint not null default 0,
   primary key (key_hash, id)
 );
-create index agenda_reminders_due on public.agenda_reminders (fire_at) where sent_at is null;
+create index if not exists agenda_reminders_due on public.agenda_reminders (fire_at) where sent_at is null;
 
 alter table public.agenda_channels  enable row level security;
 alter table public.agenda_devices   enable row level security;
 alter table public.agenda_reminders enable row level security;
 revoke all on public.agenda_channels, public.agenda_devices, public.agenda_reminders from anon, authenticated;
+grant select, insert, update, delete on public.agenda_channels, public.agenda_devices, public.agenda_reminders to service_role;
 
 -- Replace all future reminders of one channel in one transaction.
-create function public.agenda_sync(p_hash text, p_items jsonb) returns void
+create or replace function public.agenda_sync(p_hash text, p_items jsonb) returns void
 language plpgsql set search_path = '' as $$
 begin
   update public.agenda_channels set seen_at = now() where key_hash = p_hash;
@@ -46,7 +60,7 @@ begin
 end $$;
 
 -- Claim due reminders one time only, so that two runs cannot send the same one.
-create function public.agenda_claim() returns setof public.agenda_reminders
+create or replace function public.agenda_claim() returns setof public.agenda_reminders
 language sql set search_path = '' as $$
   update public.agenda_reminders r set sent_at = now(), attempts = r.attempts + 1
   where (r.key_hash, r.id) in (
@@ -61,10 +75,10 @@ grant execute on function public.agenda_sync(text, jsonb), public.agenda_claim()
 -- Each minute: call the function only if a reminder is due.
 select cron.schedule('agenda-send-due', '* * * * *', $$
   select net.http_post(
-    url := 'https://kcsjdgpatoiprgvthdlc.supabase.co/functions/v1/agenda-push',
+    url := (select value from public.app_config where key='agenda_push_url'),
     headers := jsonb_build_object('Content-Type','application/json','x-cron-secret',(select value from public.app_config where key='cron_secret')),
     body := '{"action":"due"}'::jsonb)
-  where exists (select 1 from public.agenda_reminders
+  where exists (select 1 from public.app_config where key='agenda_push_url') and exists (select 1 from public.agenda_reminders
     where sent_at is null and fire_at <= now() and fire_at > now() - interval '1 hour' and attempts < 5);
 $$);
 -- Each day: delete old reminders and channels that nobody uses.

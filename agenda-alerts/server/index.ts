@@ -6,7 +6,10 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as webpush from "jsr:@negrel/webpush@^0.3.0";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
-const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+const URL_ = Deno.env.get("SUPABASE_URL")!;
+// New projects have SUPABASE_SECRET_KEYS. Old projects have only SUPABASE_SERVICE_ROLE_KEY.
+const SECRET = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}").default ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const db = createClient(URL_, SECRET, { auth: { persistSession: false } });
 const MAX_CHANNELS = 500, MAX_DEVICES = 5, MAX_ITEMS = 300, MAX_BODY = 1_500_000;
 const CORS = {
   "Access-Control-Allow-Origin": "*", // the Agenda file has the origin "null"
@@ -19,9 +22,28 @@ class Bad extends Error { constructor(m: string, public status = 400) { super(m)
 const must = <T extends { error: any }>(r: T): T => { if (r.error) throw r.error; return r; };
 
 let cfg: Record<string, string> | null = null, server: any = null;
+async function readConfig() {
+  return Object.fromEntries(must(await db.from("app_config").select("key,value")).data!.map((r: any) => [r.key, r.value])) as Record<string, string>;
+}
 async function config() {
-  if (!cfg) cfg = Object.fromEntries(must(await db.from("app_config").select("key,value")).data!.map((r: any) => [r.key, r.value]));
-  return cfg!;
+  if (cfg) return cfg;
+  let c = await readConfig();
+  // First call in a new project: make the push keys and store the address for the cron job.
+  const add: { key: string; value: string }[] = [];
+  if (!c.vapid_keys) add.push({ key: "vapid_keys", value: JSON.stringify(await webpush.exportVapidKeys(await webpush.generateVapidKeys({ extractable: true }))) });
+  if (!c.vapid_subject) add.push({ key: "vapid_subject", value: URL_ });
+  if (!c.agenda_push_url) add.push({ key: "agenda_push_url", value: URL_ + "/functions/v1/agenda-push" });
+  if (add.length) {
+    must(await db.from("app_config").upsert(add, { onConflict: "key", ignoreDuplicates: true }));
+    c = await readConfig(); // another call can be first: use the stored keys
+  }
+  return cfg = c;
+}
+// The public push key, in the format that browsers use.
+async function publicKey() {
+  const { x, y } = JSON.parse((await config()).vapid_keys).publicKey;
+  const bin = (s: string) => atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return btoa("\x04" + bin(x) + bin(y)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 async function appServer() {
   if (!server) {
@@ -118,6 +140,7 @@ Deno.serve(async (req) => {
       if (!secret || req.headers.get("x-cron-secret") !== secret) throw new Bad("Not permitted.", 401);
       return json(await sendDue());
     }
+    if (b?.action === "setup") return json({ publicKey: await publicKey() });
     if (typeof b?.key !== "string" || !/^[0-9a-f]{48}$/.test(b.key)) throw new Bad("The key is not correct.", 401);
     const hash = await sha(b.key);
     const state = async () => { const l = await devices(hash); return { devices: l.length, here: l.some((d: any) => d.here) }; };

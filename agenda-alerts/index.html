@@ -7,7 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Agenda reminders</title>
 <link rel="manifest" href="manifest.json">
-<link rel="apple-touch-icon" href="../icon-192.png">
+<link rel="apple-touch-icon" href="icon.png">
 <style>
 :root{--bg:#fbfbfa;--ink:#242424;--soft:#6a6a68;--line:#e5e5e2;--mark:#3d6273;--on:#fff;color-scheme:light dark}
 @media(prefers-color-scheme:dark){:root{--bg:#17181a;--ink:#d6d5d1;--soft:#96958f;--line:#2c2e31;--mark:#93b4c2;--on:#17181a}}
@@ -30,31 +30,38 @@ input{width:100%;border:1px solid var(--line);background:transparent;color:var(-
 </main>
 <script>
 'use strict';
-const API='https://kcsjdgpatoiprgvthdlc.supabase.co/functions/v1/agenda-push';
-const VAPID='BJIBC7i3B0dBIgycvKV2xVrcO4qip2C4gp7ALtwM9EaXDzmwIUYN1hoft9HGsZ4BT_P7vT0IPGtPGdIw5Ohxv_I';
+const api=()=>'https://'+link.project+'.supabase.co/functions/v1/agenda-push';
 const $=id=>document.getElementById(id);
 const say=(h,t)=>{$('head').textContent=h;$('text').textContent=t};
 const bytes=s=>Uint8Array.from(atob((s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
-// The link holds two keys. "k" goes to the server. "s" decrypts the reminders and stays on this device.
-const find=s=>{const k=s.match(/k=([0-9a-f]{48})(?![0-9a-f])/),x=s.match(/s=([0-9a-f]{64})(?![0-9a-f])/);return k&&x?{key:k[1],secret:x[1]}:null};
-let link={key:'',secret:'',here:false};
+// The link holds the Supabase project "p" and two keys. "k" goes to the server. "s" decrypts the reminders and stays on this device.
+const find=s=>{const k=s.match(/k=([0-9a-f]{48})(?![0-9a-f])/),x=s.match(/s=([0-9a-f]{64})(?![0-9a-f])/),p=s.match(/p=([a-z0-9]{20})(?![a-z0-9])/);return k&&x&&p?{key:k[1],secret:x[1],project:p[1]}:null};
+let link={key:'',secret:'',project:'',here:false};
 try{link=JSON.parse(localStorage.getItem('agenda-alerts.link'))||link}catch(_){}
 const fromUrl=find(location.hash);
 if(fromUrl)link={...fromUrl,here:/[&#]here=1/.test(location.hash)||(link.key===fromUrl.key&&link.here)};
 const ios=/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 const installed=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
 
+async function call(b){
+  const r=await fetch(api(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}),j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||'The server did not answer.');
+  return j;
+}
 async function connect(){
+  const vapid=(await call({action:'setup'})).publicKey;
   localStorage.setItem('agenda-alerts.link',JSON.stringify(link));
-  await (await caches.open('agenda-alerts')).put('link',new Response(JSON.stringify({...link,api:API,vapid:VAPID})));
+  await (await caches.open('agenda-alerts')).put('link',new Response(JSON.stringify({...link,api:api(),vapid})));
   await navigator.serviceWorker.register('sw.js');
   // .ready can return the 168 Hours worker of the parent folder, so wait for this one.
   const reg=await navigator.serviceWorker.getRegistration('./');
   const w=reg.installing||reg.waiting;
   if(!reg.active&&w)await new Promise((ok,no)=>w.addEventListener('statechange',()=>{if(w.state==='activated')ok();if(w.state==='redundant')no(new Error('The page did not start correctly.'))}));
-  const sub=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(VAPID)});
-  const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'subscribe',key:link.key,here:link.here,subscription:sub.toJSON()})});
-  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||'The server did not answer.');
+  let sub=await reg.pushManager.getSubscription();
+  const old=sub?.options?.applicationServerKey;
+  if(old&&String(new Uint8Array(old))!==String(bytes(vapid))){await sub.unsubscribe();sub=null} // from a different server
+  sub??=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(vapid)});
+  await call({action:'subscribe',key:link.key,here:link.here,subscription:sub.toJSON()});
 }
 async function run(){
   $('go').disabled=true;say('Please wait','The browser connects to the reminder server.');
