@@ -79,8 +79,10 @@ async function send(hash: string, msg: { data: string; tag: string }) {
   for (const d of await devices(hash)) {
     try {
       const s = await app.subscribe({ endpoint: d.endpoint, keys: { p256dh: d.p256dh, auth: d.auth } });
-      await s.pushTextMessage(JSON.stringify(msg), { urgency: "high", ttl: 3600 });
+      // The topic replaces an older copy that waits for an offline device. Thus repeats do not collect.
+      await s.pushTextMessage(JSON.stringify(msg), { urgency: "high", ttl: 21600, topic: msg.tag.slice(0, 32) });
       sent++;
+      await db.from("agenda_devices").update({ sent_at: new Date().toISOString() }).eq("id", d.id);
     } catch (e: any) {
       const status = e?.response?.status;
       if (status === 404 || status === 410) await db.from("agenda_devices").delete().eq("id", d.id);
@@ -97,7 +99,7 @@ async function sendDue() {
     try { res = await send(r.key_hash, { data: r.data, tag: r.id }); } catch (e: any) { console.error("send error", e?.message ?? e); }
     sent += res.sent;
     // No device got it because of a temporary error: release it for the next minute.
-    if (!res.sent && res.retry) await db.from("agenda_reminders").update({ sent_at: null }).eq("key_hash", r.key_hash).eq("id", r.id);
+    if (!res.sent && res.retry) await db.from("agenda_reminders").update({ sends: r.sends - 1, attempts: r.attempts + 1, fire_at: new Date().toISOString() }).eq("key_hash", r.key_hash).eq("id", r.id);
   }
   return { due: due.length, sent };
 }
@@ -115,17 +117,42 @@ async function subscribe(hash: string, b: any) {
   const list = await devices(hash), known = list.find((d: any) => d.endpoint === s.endpoint);
   if (!known && list.length >= MAX_DEVICES) throw new Bad("The maximum is " + MAX_DEVICES + " devices.");
   must(await db.from("agenda_devices").upsert(
-    { key_hash: hash, endpoint: s.endpoint, p256dh: s.keys.p256dh, auth: s.keys.auth, here: b.here === true || known?.here === true },
+    { key_hash: hash, endpoint: s.endpoint, p256dh: s.keys.p256dh, auth: s.keys.auth, here: b.here === true || known?.here === true, created_at: new Date().toISOString() },
     { onConflict: "key_hash,endpoint" }));
 }
+const goodId = (s: unknown): s is string => typeof s === "string" && /^[\w-]{1,64}$/.test(s);
 function cleanItems(a: unknown) {
   if (!Array.isArray(a) || a.length > MAX_ITEMS) throw new Bad("The reminder list is not correct.");
   const seen = new Set<string>(), now = Date.now();
   return a.filter((i: any) => {
     const t = Date.parse(i?.at);
-    if (typeof i?.id !== "string" || i.id.length > 100 || !sealed(i.data) || !(t > now - 6e4) || t > now + 100 * 864e5 || seen.has(i.id)) return false;
+    if (!goodId(i?.id) || !sealed(i.data) || !(t > now - 6e4) || t > now + 100 * 864e5 || seen.has(i.id)) return false;
     seen.add(i.id); return true;
-  }).map((i: any) => ({ id: i.id, at: new Date(i.at).toISOString(), data: i.data }));
+  }).map((i: any) => ({ id: i.id, at: new Date(i.at).toISOString(), data: i.data, repeat: Number.isInteger(i.repeat) ? i.repeat : 0 }));
+}
+
+// What the Agenda file needs to know: is the browser connected, and did the person answer?
+async function state(hash: string) {
+  const now = Date.now(), t = (s: string | null) => s ? Date.parse(s) : 0, ago = (n: number) => n ? Math.max(0, now - n) : null;
+  const list = await devices(hash);
+  const here = list.filter((d: any) => d.here).sort((a: any, b: any) => Math.max(t(b.received_at), t(b.created_at)) - Math.max(t(a.received_at), t(a.created_at)))[0];
+  const rows = must(await db.from("agenda_reminders").select("id,fire_at,sends,received_at,acked_at").eq("key_hash", hash)
+    .gt("sent_at", new Date(now - 6 * 36e5).toISOString()).order("sent_at", { ascending: false }).limit(50)).data!;
+  return {
+    devices: list.length, here: !!here, newAgo: ago(t(here?.created_at)), sentAgo: ago(t(here?.sent_at)), receivedAgo: ago(t(here?.received_at)),
+    recent: rows.map((r: any) => ({ id: r.id, received: !!r.received_at, done: !!r.acked_at, again: r.sends ? 0 : Math.max(0, t(r.fire_at) - now) })),
+  };
+}
+// received: the device showed it. done: the person answered. snooze: send it again in 10 minutes.
+async function answer(hash: string, b: any) {
+  if (!goodId(b.id)) throw new Bad("The id is not correct.");
+  const at = new Date().toISOString(), row = (v: any) => db.from("agenda_reminders").update(v).eq("key_hash", hash).eq("id", b.id).not("sent_at", "is", null);
+  if (b.state === "received") {
+    if (typeof b.endpoint === "string") must(await db.from("agenda_devices").update({ received_at: at }).eq("key_hash", hash).eq("endpoint", b.endpoint));
+    must(await row({ received_at: at }));
+  } else if (b.state === "done") must(await row({ acked_at: at }));
+  else if (b.state === "snooze") must(await row({ acked_at: null, received_at: null, sends: 0, attempts: 0, fire_at: new Date(Date.now() + 57e4).toISOString() }));
+  else throw new Bad("The state is not known.");
 }
 
 Deno.serve(async (req) => {
@@ -143,11 +170,15 @@ Deno.serve(async (req) => {
     if (b?.action === "setup") return json({ publicKey: await publicKey() });
     if (typeof b?.key !== "string" || !/^[0-9a-f]{48}$/.test(b.key)) throw new Bad("The key is not correct.", 401);
     const hash = await sha(b.key);
-    const state = async () => { const l = await devices(hash); return { devices: l.length, here: l.some((d: any) => d.here) }; };
     switch (b.action) {
-      case "status": return json(await state());
-      case "subscribe": await subscribe(hash, b); return json(await state());
-      case "sync": must(await db.rpc("agenda_sync", { p_hash: hash, p_items: cleanItems(b.items) })); return json(await state());
+      case "status": return json(await state(hash));
+      case "ack": await answer(hash, b); return json({ ok: true });
+      case "subscribe": await subscribe(hash, b); return json(await state(hash));
+      case "sync": {
+        const keep = Array.isArray(b.keep) ? b.keep.filter(goodId).slice(0, 500) : null;
+        must(await db.rpc("agenda_sync", { p_hash: hash, p_items: cleanItems(b.items), p_keep: keep }));
+        return json(await state(hash));
+      }
       case "remove": must(await db.from("agenda_channels").delete().eq("key_hash", hash)); return json({ ok: true });
       case "test": {
         if (!sealed(b.data)) throw new Bad("The test is not encrypted.");

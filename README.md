@@ -231,7 +231,11 @@ A browser cannot deliver Web Push to a local file. Thus the page in `agenda-aler
 
 The Agenda file makes two random keys. The first key identifies the file, and the server stores only its SHA-256 hash. The second key encrypts the name and text of each reminder (AES-GCM). The second key is only in the Agenda file and on the devices that receive reminders. Never send it to the server.
 
-The server gets the time of each reminder for the next 90 days and the encrypted text. It does not get the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
+The server gets the time of each reminder for the next 90 days and the encrypted text. It does not get the notes.
+
+**Alerts:** a reminder repeats every 2 minutes, 5 times, until the person answers (Done, In 10 minutes, or close). The worker confirms each push (`ack` with `received`), so the Agenda file can show a warning if the browser is not connected. Each time the receiver page opens, it repairs the connection. It also replaces a push subscription that is older than 12 hours.
+
+**Storage:** the worker keeps its link in IndexedDB. Do not use Cache Storage for it, because the 168 Hours worker deletes all caches of the site when it gets a new version. To release a new version of the receiver, change `CACHE` in `agenda-alerts/sw.js`. Each minute, a cron job calls `agenda-push` if a reminder is due.
 
 **To use a different Supabase project or site:** run `setup.sql`, deploy `agenda-push`, and put the page files on a site. Then enter both addresses in the Agenda file, in Settings, under "Use your own server". The function makes its own push keys.
 
