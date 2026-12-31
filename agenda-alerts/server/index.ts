@@ -1,0 +1,138 @@
+// Edge Function "agenda-push": stores reminders of the Agenda file and sends them as Web Push.
+// Deploy with verify_jwt = false. The function does its own checks:
+// clients prove ownership with a random 192-bit key, and cron uses x-cron-secret.
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import * as webpush from "jsr:@negrel/webpush@^0.3.0";
+import { createClient } from "jsr:@supabase/supabase-js@2";
+
+const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+const MAX_CHANNELS = 500, MAX_DEVICES = 5, MAX_ITEMS = 300, MAX_BODY = 1_500_000;
+const CORS = {
+  "Access-Control-Allow-Origin": "*", // the Agenda file has the origin "null"
+  "Access-Control-Allow-Headers": "content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (b: unknown, status = 200) =>
+  new Response(JSON.stringify(b), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+class Bad extends Error { constructor(m: string, public status = 400) { super(m); } }
+const must = <T extends { error: any }>(r: T): T => { if (r.error) throw r.error; return r; };
+
+let cfg: Record<string, string> | null = null, server: any = null;
+async function config() {
+  if (!cfg) cfg = Object.fromEntries(must(await db.from("app_config").select("key,value")).data!.map((r: any) => [r.key, r.value]));
+  return cfg!;
+}
+async function appServer() {
+  if (!server) {
+    const c = await config();
+    const vapidKeys = await webpush.importVapidKeys(JSON.parse(c.vapid_keys), { extractable: false });
+    server = await webpush.ApplicationServer.new({ contactInformation: c.vapid_subject, vapidKeys });
+  }
+  return server;
+}
+const sha = async (s: string) =>
+  [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+// Send only to real push services, so that nobody can point this server at other addresses.
+function goodEndpoint(u: unknown) {
+  if (typeof u !== "string" || u.length > 1000) return false;
+  try {
+    const { protocol, hostname: h, port } = new URL(u);
+    return protocol === "https:" && !port && (h === "fcm.googleapis.com" || h === "web.push.apple.com" ||
+      h.endsWith(".push.apple.com") || h.endsWith(".push.services.mozilla.com") || h.endsWith(".notify.windows.com"));
+  } catch { return false; }
+}
+const b64 = (s: unknown, max: number) => typeof s === "string" && s.length <= max && /^[\w-]+=*$/.test(s);
+
+async function devices(hash: string) {
+  return must(await db.from("agenda_devices").select("*").eq("key_hash", hash)).data!;
+}
+async function send(hash: string, msg: { title: string; body: string; tag: string }) {
+  const app = await appServer();
+  let sent = 0, retry = false;
+  for (const d of await devices(hash)) {
+    try {
+      const s = await app.subscribe({ endpoint: d.endpoint, keys: { p256dh: d.p256dh, auth: d.auth } });
+      await s.pushTextMessage(JSON.stringify(msg), { urgency: "high", ttl: 3600 });
+      sent++;
+    } catch (e: any) {
+      const status = e?.response?.status;
+      if (status === 404 || status === 410) await db.from("agenda_devices").delete().eq("id", d.id);
+      else { retry = true; console.error("push error", status, e?.message ?? e); }
+    }
+  }
+  return { sent, retry };
+}
+async function sendDue() {
+  const due = must(await db.rpc("agenda_claim")).data ?? [];
+  let sent = 0;
+  for (const r of due) {
+    let res = { sent: 0, retry: true };
+    try { res = await send(r.key_hash, { title: r.title, body: r.body, tag: r.id }); } catch (e: any) { console.error("send error", e?.message ?? e); }
+    sent += res.sent;
+    // No device got it because of a temporary error: release it for the next minute.
+    if (!res.sent && res.retry) await db.from("agenda_reminders").update({ sent_at: null }).eq("key_hash", r.key_hash).eq("id", r.id);
+  }
+  return { due: due.length, sent };
+}
+
+async function subscribe(hash: string, b: any) {
+  const s = b.subscription;
+  if (!goodEndpoint(s?.endpoint) || !b64(s?.keys?.p256dh, 200) || !b64(s?.keys?.auth, 100)) throw new Bad("The subscription is not correct.");
+  const have = must(await db.from("agenda_channels").select("key_hash").eq("key_hash", hash)).data!;
+  if (!have.length) {
+    const { count } = must(await db.from("agenda_channels").select("*", { count: "exact", head: true }));
+    if ((count ?? 0) >= MAX_CHANNELS) throw new Bad("The server is full.", 503);
+    must(await db.from("agenda_channels").upsert({ key_hash: hash }));
+  }
+  if (typeof b.old === "string") await db.from("agenda_devices").delete().eq("key_hash", hash).eq("endpoint", b.old);
+  const list = await devices(hash), known = list.find((d: any) => d.endpoint === s.endpoint);
+  if (!known && list.length >= MAX_DEVICES) throw new Bad("The maximum is " + MAX_DEVICES + " devices.");
+  must(await db.from("agenda_devices").upsert(
+    { key_hash: hash, endpoint: s.endpoint, p256dh: s.keys.p256dh, auth: s.keys.auth, here: b.here === true || known?.here === true },
+    { onConflict: "key_hash,endpoint" }));
+}
+function cleanItems(a: unknown) {
+  if (!Array.isArray(a) || a.length > MAX_ITEMS) throw new Bad("The reminder list is not correct.");
+  const seen = new Set<string>(), now = Date.now();
+  return a.filter((i: any) => {
+    const t = Date.parse(i?.at);
+    if (typeof i?.id !== "string" || i.id.length > 100 || typeof i.title !== "string" || typeof i.body !== "string" || !(t > now - 6e4) || t > now + 100 * 864e5 || seen.has(i.id)) return false;
+    seen.add(i.id); return true;
+  }).map((i: any) => ({ id: i.id, at: new Date(i.at).toISOString(), title: i.title.replaceAll("\0", "").slice(0, 200), body: i.body.replaceAll("\0", "").slice(0, 200) }));
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  try {
+    if (req.method !== "POST") throw new Bad("Use POST.", 405);
+    const text = await req.text();
+    if (text.length > MAX_BODY) throw new Bad("The request is too large.", 413);
+    let b: any; try { b = JSON.parse(text); } catch { throw new Bad("The request is not JSON."); }
+    if (b?.action === "due") {
+      const secret = (await config()).cron_secret;
+      if (!secret || req.headers.get("x-cron-secret") !== secret) throw new Bad("Not permitted.", 401);
+      return json(await sendDue());
+    }
+    if (typeof b?.key !== "string" || !/^[0-9a-f]{48}$/.test(b.key)) throw new Bad("The key is not correct.", 401);
+    const hash = await sha(b.key);
+    const state = async () => { const l = await devices(hash); return { devices: l.length, here: l.some((d: any) => d.here) }; };
+    switch (b.action) {
+      case "status": return json(await state());
+      case "subscribe": await subscribe(hash, b); return json(await state());
+      case "sync": must(await db.rpc("agenda_sync", { p_hash: hash, p_items: cleanItems(b.items) })); return json(await state());
+      case "remove": must(await db.from("agenda_channels").delete().eq("key_hash", hash)); return json({ ok: true });
+      case "test": {
+        const ok = must(await db.from("agenda_channels").update({ last_test_at: new Date().toISOString() }).eq("key_hash", hash)
+          .or("last_test_at.is.null,last_test_at.lt." + new Date(Date.now() - 1e4).toISOString()).select("key_hash")).data!;
+        if (!ok.length) throw new Bad("Wait 10 seconds and try again.", 429);
+        return json({ sent: (await send(hash, { title: "Agenda", body: "This is a test reminder.", tag: "test" })).sent });
+      }
+      default: throw new Bad("The action is not known.");
+    }
+  } catch (e: any) {
+    if (e instanceof Bad) return json({ error: e.message }, e.status);
+    console.error("handler error", e?.message ?? e);
+    return json({ error: "The server had an error." }, 500);
+  }
+});

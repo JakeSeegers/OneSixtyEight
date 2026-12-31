@@ -213,6 +213,30 @@ Supabase Cron (pg_cron)
 
 ---
 
+## Agenda Reminders (`agenda-alerts/`)
+
+A separate agenda app exists as one HTML file that people get by email. That file is not in this repository. It keeps its data in the browser.
+
+A browser cannot deliver Web Push to a local file. Thus the page in `agenda-alerts/` receives the reminders for that file. It uses this Supabase project, but it does not use the 168 Hours tables, prompts, or service worker.
+
+| Part | Location |
+|---|---|
+| Receiver page and service worker | `agenda-alerts/index.html`, `agenda-alerts/sw.js` |
+| Edge Function `agenda-push` (`verify_jwt` = false) | `agenda-alerts/server/index.ts` |
+| Tables `agenda_*` and two cron jobs | `agenda-alerts/server/schema.sql` |
+
+The Agenda file makes a random key. The server stores only the SHA-256 hash of this key. The server gets the name and time of each reminder for the next 90 days, but not the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
+
+**To move to a different Supabase project or site:**
+
+1. Run `schema.sql` in the new project, after you change the URL in it.
+2. Add `vapid_keys`, `vapid_subject`, and `cron_secret` to `app_config` in the new project.
+3. Deploy `agenda-push` with `verify_jwt` = false.
+4. Change `API` and `VAPID` in `agenda-alerts/index.html`.
+5. Change the two addresses in `ALERTS` at the top of the script in the Agenda file.
+
+---
+
 ## Design System
 
 All visual tokens are CSS custom properties on `:root`:

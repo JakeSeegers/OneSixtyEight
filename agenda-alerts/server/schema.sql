@@ -1,0 +1,75 @@
+-- Closed-tab reminders for the Agenda file. Separate from the 168 Hours tables.
+-- Only the service role can use these tables and functions (RLS on, no policies).
+create table public.agenda_channels (
+  key_hash     text primary key,               -- SHA-256 of the secret key in the Agenda file
+  created_at   timestamptz not null default now(),
+  seen_at      timestamptz not null default now(),
+  last_test_at timestamptz
+);
+create table public.agenda_devices (
+  id           uuid primary key default gen_random_uuid(),
+  key_hash     text not null references public.agenda_channels on delete cascade,
+  endpoint     text not null,
+  p256dh       text not null,
+  auth         text not null,
+  here         boolean not null default false, -- true: same browser as the Agenda file
+  created_at   timestamptz not null default now(),
+  unique (key_hash, endpoint)
+);
+create table public.agenda_reminders (
+  key_hash     text not null references public.agenda_channels on delete cascade,
+  id           text not null,
+  fire_at      timestamptz not null,
+  title        text not null,
+  body         text not null,
+  sent_at      timestamptz,
+  attempts     smallint not null default 0,
+  primary key (key_hash, id)
+);
+create index agenda_reminders_due on public.agenda_reminders (fire_at) where sent_at is null;
+
+alter table public.agenda_channels  enable row level security;
+alter table public.agenda_devices   enable row level security;
+alter table public.agenda_reminders enable row level security;
+revoke all on public.agenda_channels, public.agenda_devices, public.agenda_reminders from anon, authenticated;
+
+-- Replace all future reminders of one channel in one transaction.
+create function public.agenda_sync(p_hash text, p_items jsonb) returns void
+language plpgsql set search_path = '' as $$
+begin
+  update public.agenda_channels set seen_at = now() where key_hash = p_hash;
+  if not found then return; end if;
+  delete from public.agenda_reminders where key_hash = p_hash and sent_at is null and fire_at > now();
+  insert into public.agenda_reminders (key_hash, id, fire_at, title, body)
+  select p_hash, i->>'id', (i->>'at')::timestamptz, i->>'title', i->>'body'
+  from jsonb_array_elements(p_items) i
+  on conflict (key_hash, id) do nothing;
+end $$;
+
+-- Claim due reminders one time only, so that two runs cannot send the same one.
+create function public.agenda_claim() returns setof public.agenda_reminders
+language sql set search_path = '' as $$
+  update public.agenda_reminders r set sent_at = now(), attempts = r.attempts + 1
+  where (r.key_hash, r.id) in (
+    select key_hash, id from public.agenda_reminders
+    where sent_at is null and fire_at <= now() and fire_at > now() - interval '1 hour' and attempts < 5
+    order by fire_at limit 200 for update skip locked)
+  returning r.*;
+$$;
+revoke execute on function public.agenda_sync(text, jsonb), public.agenda_claim() from public, anon, authenticated;
+grant execute on function public.agenda_sync(text, jsonb), public.agenda_claim() to service_role;
+
+-- Each minute: call the function only if a reminder is due.
+select cron.schedule('agenda-send-due', '* * * * *', $$
+  select net.http_post(
+    url := 'https://kcsjdgpatoiprgvthdlc.supabase.co/functions/v1/agenda-push',
+    headers := jsonb_build_object('Content-Type','application/json','x-cron-secret',(select value from public.app_config where key='cron_secret')),
+    body := '{"action":"due"}'::jsonb)
+  where exists (select 1 from public.agenda_reminders
+    where sent_at is null and fire_at <= now() and fire_at > now() - interval '1 hour' and attempts < 5);
+$$);
+-- Each day: delete old reminders and channels that nobody uses.
+select cron.schedule('agenda-cleanup', '17 9 * * *', $$
+  delete from public.agenda_reminders where fire_at < now() - interval '2 days';
+  delete from public.agenda_channels where seen_at < now() - interval '120 days';
+$$);

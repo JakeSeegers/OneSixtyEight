@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Agenda reminders</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="../icon-192.png">
+<style>
+:root{--bg:#fbfbfa;--ink:#242424;--soft:#6a6a68;--line:#e5e5e2;--mark:#3d6273;--on:#fff;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#17181a;--ink:#d6d5d1;--soft:#96958f;--line:#2c2e31;--mark:#93b4c2;--on:#17181a}}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:460px;margin:0 auto;padding:16vh 24px 40px}
+h1{font-size:1.35rem;margin-bottom:12px}p{margin-bottom:16px;color:var(--soft)}
+button,input{font:inherit;border-radius:8px;padding:10px 16px}
+button{border:0;background:var(--mark);color:var(--on);font-weight:600;cursor:pointer}
+input{width:100%;border:1px solid var(--line);background:transparent;color:var(--ink);margin:4px 0 16px}
+:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="head">Agenda reminders</h1>
+  <p id="text" role="status"></p>
+  <label id="codeBox" hidden>Link or code<input id="code" autocomplete="off"></label>
+  <button id="go" hidden>Allow reminders</button>
+</main>
+<script>
+'use strict';
+const API='https://kcsjdgpatoiprgvthdlc.supabase.co/functions/v1/agenda-push';
+const VAPID='BJIBC7i3B0dBIgycvKV2xVrcO4qip2C4gp7ALtwM9EaXDzmwIUYN1hoft9HGsZ4BT_P7vT0IPGtPGdIw5Ohxv_I';
+const $=id=>document.getElementById(id);
+const say=(h,t)=>{$('head').textContent=h;$('text').textContent=t};
+const bytes=s=>Uint8Array.from(atob((s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+const find=s=>(s.match(/(?:^|k=)([0-9a-f]{48})(?![0-9a-f])/)||[])[1]||'';
+let link={key:'',here:false};
+try{link=JSON.parse(localStorage.getItem('agenda-alerts.link'))||link}catch(_){}
+const fromUrl=find(location.hash);
+if(fromUrl)link={key:fromUrl,here:/[&#]here=1/.test(location.hash)||(link.key===fromUrl&&link.here)};
+const ios=/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const installed=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+
+async function connect(){
+  localStorage.setItem('agenda-alerts.link',JSON.stringify(link));
+  await (await caches.open('agenda-alerts')).put('link',new Response(JSON.stringify({...link,api:API,vapid:VAPID})));
+  await navigator.serviceWorker.register('sw.js');
+  // .ready can return the 168 Hours worker of the parent folder, so wait for this one.
+  const reg=await navigator.serviceWorker.getRegistration('./');
+  const w=reg.installing||reg.waiting;
+  if(!reg.active&&w)await new Promise((ok,no)=>w.addEventListener('statechange',()=>{if(w.state==='activated')ok();if(w.state==='redundant')no(new Error('The page did not start correctly.'))}));
+  const sub=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(VAPID)});
+  const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'subscribe',...link,subscription:sub.toJSON()})});
+  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||'The server did not answer.');
+}
+async function run(){
+  $('go').disabled=true;say('Please wait','The browser connects to the reminder server.');
+  try{await connect();$('go').hidden=$('codeBox').hidden=true;
+    say('Reminders are on',link.here?'You can close this tab. Go back to your agenda.':'This device now gets the reminders from your agenda. You can close this page.')}
+  catch(e){say('Reminders are not on',e.message+' Try again.');$('go').hidden=false}
+  $('go').disabled=false;
+}
+$('go').onclick=async()=>{
+  if(!link.key){link.key=find($('code').value.trim());if(!link.key)return say('Agenda reminders','This code is not correct. Copy the link from Settings in your agenda, and paste it here.')}
+  const p=await Notification.requestPermission();
+  if(p!=='granted')return say('Notifications are blocked','Allow notifications for this page in the site settings of the browser. Then try again.');
+  run();
+};
+if(ios&&!installed)say('Add this page to the Home Screen','1. Copy the link that you received. 2. Select Share, then Add to Home Screen. 3. Open Reminders from the Home Screen, and paste the link there.');
+else if(!('serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window))say('This browser cannot get reminders','Use Chrome, Edge, or Firefox in a normal window. Private windows do not work.');
+else if(link.key&&Notification.permission==='granted')run();
+else{say('Agenda reminders','Allow notifications to get your reminders when the agenda is closed.');$('codeBox').hidden=!!link.key;$('go').hidden=false}
+</script>
+</body>
+</html>

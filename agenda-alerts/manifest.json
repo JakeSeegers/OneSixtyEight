@@ -1,0 +1,11 @@
+{
+  "name": "Agenda reminders",
+  "short_name": "Reminders",
+  "id": "agenda-alerts",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fbfbfa",
+  "theme_color": "#fbfbfa",
+  "icons": [{ "src": "../icon-192.png", "sizes": "192x192", "type": "image/png" }]
+}
