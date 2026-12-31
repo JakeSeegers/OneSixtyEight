@@ -225,7 +225,9 @@ A browser cannot deliver Web Push to a local file. Thus the page in `agenda-aler
 | Edge Function `agenda-push` (`verify_jwt` = false) | `agenda-alerts/server/index.ts` |
 | Tables `agenda_*` and two cron jobs | `agenda-alerts/server/schema.sql` |
 
-The Agenda file makes a random key. The server stores only the SHA-256 hash of this key. The server gets the name and time of each reminder for the next 90 days, but not the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
+The Agenda file makes two random keys. The first key identifies the file, and the server stores only its SHA-256 hash. The second key encrypts the name and text of each reminder (AES-GCM). The second key is only in the Agenda file and on the devices that receive reminders. Never send it to the server.
+
+The server gets the time of each reminder for the next 90 days and the encrypted text. It does not get the notes. Each minute, a cron job calls `agenda-push` if a reminder is due.
 
 **To move to a different Supabase project or site:**
 

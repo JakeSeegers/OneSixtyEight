@@ -1,4 +1,5 @@
 // Edge Function "agenda-push": stores reminders of the Agenda file and sends them as Web Push.
+// The names in the reminders are encrypted. Only the Agenda file and the receiver page have the key.
 // Deploy with verify_jwt = false. The function does its own checks:
 // clients prove ownership with a random 192-bit key, and cron uses x-cron-secret.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -44,10 +45,13 @@ function goodEndpoint(u: unknown) {
 }
 const b64 = (s: unknown, max: number) => typeof s === "string" && s.length <= max && /^[\w-]+=*$/.test(s);
 
+// Accept only encrypted text: "iv.ciphertext".
+const sealed = (s: unknown): s is string => typeof s === "string" && s.length <= 2500 && /^[\w-]{16}\.[\w-]{300,}$/.test(s);
+
 async function devices(hash: string) {
   return must(await db.from("agenda_devices").select("*").eq("key_hash", hash)).data!;
 }
-async function send(hash: string, msg: { title: string; body: string; tag: string }) {
+async function send(hash: string, msg: { data: string; tag: string }) {
   const app = await appServer();
   let sent = 0, retry = false;
   for (const d of await devices(hash)) {
@@ -68,7 +72,7 @@ async function sendDue() {
   let sent = 0;
   for (const r of due) {
     let res = { sent: 0, retry: true };
-    try { res = await send(r.key_hash, { title: r.title, body: r.body, tag: r.id }); } catch (e: any) { console.error("send error", e?.message ?? e); }
+    try { res = await send(r.key_hash, { data: r.data, tag: r.id }); } catch (e: any) { console.error("send error", e?.message ?? e); }
     sent += res.sent;
     // No device got it because of a temporary error: release it for the next minute.
     if (!res.sent && res.retry) await db.from("agenda_reminders").update({ sent_at: null }).eq("key_hash", r.key_hash).eq("id", r.id);
@@ -97,9 +101,9 @@ function cleanItems(a: unknown) {
   const seen = new Set<string>(), now = Date.now();
   return a.filter((i: any) => {
     const t = Date.parse(i?.at);
-    if (typeof i?.id !== "string" || i.id.length > 100 || typeof i.title !== "string" || typeof i.body !== "string" || !(t > now - 6e4) || t > now + 100 * 864e5 || seen.has(i.id)) return false;
+    if (typeof i?.id !== "string" || i.id.length > 100 || !sealed(i.data) || !(t > now - 6e4) || t > now + 100 * 864e5 || seen.has(i.id)) return false;
     seen.add(i.id); return true;
-  }).map((i: any) => ({ id: i.id, at: new Date(i.at).toISOString(), title: i.title.replaceAll("\0", "").slice(0, 200), body: i.body.replaceAll("\0", "").slice(0, 200) }));
+  }).map((i: any) => ({ id: i.id, at: new Date(i.at).toISOString(), data: i.data }));
 }
 
 Deno.serve(async (req) => {
@@ -123,10 +127,11 @@ Deno.serve(async (req) => {
       case "sync": must(await db.rpc("agenda_sync", { p_hash: hash, p_items: cleanItems(b.items) })); return json(await state());
       case "remove": must(await db.from("agenda_channels").delete().eq("key_hash", hash)); return json({ ok: true });
       case "test": {
+        if (!sealed(b.data)) throw new Bad("The test is not encrypted.");
         const ok = must(await db.from("agenda_channels").update({ last_test_at: new Date().toISOString() }).eq("key_hash", hash)
           .or("last_test_at.is.null,last_test_at.lt." + new Date(Date.now() - 1e4).toISOString()).select("key_hash")).data!;
         if (!ok.length) throw new Bad("Wait 10 seconds and try again.", 429);
-        return json({ sent: (await send(hash, { title: "Agenda", body: "This is a test reminder.", tag: "test" })).sent });
+        return json({ sent: (await send(hash, { data: b.data, tag: "test" })).sent });
       }
       default: throw new Bad("The action is not known.");
     }

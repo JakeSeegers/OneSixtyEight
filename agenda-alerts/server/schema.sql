@@ -20,8 +20,7 @@ create table public.agenda_reminders (
   key_hash     text not null references public.agenda_channels on delete cascade,
   id           text not null,
   fire_at      timestamptz not null,
-  title        text not null,
-  body         text not null,
+  data         text not null,                  -- encrypted name and text; the server has no key for it
   sent_at      timestamptz,
   attempts     smallint not null default 0,
   primary key (key_hash, id)
@@ -40,8 +39,8 @@ begin
   update public.agenda_channels set seen_at = now() where key_hash = p_hash;
   if not found then return; end if;
   delete from public.agenda_reminders where key_hash = p_hash and sent_at is null and fire_at > now();
-  insert into public.agenda_reminders (key_hash, id, fire_at, title, body)
-  select p_hash, i->>'id', (i->>'at')::timestamptz, i->>'title', i->>'body'
+  insert into public.agenda_reminders (key_hash, id, fire_at, data)
+  select p_hash, i->>'id', (i->>'at')::timestamptz, i->>'data'
   from jsonb_array_elements(p_items) i
   on conflict (key_hash, id) do nothing;
 end $$;

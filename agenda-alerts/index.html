@@ -25,7 +25,7 @@ input{width:100%;border:1px solid var(--line);background:transparent;color:var(-
 <main>
   <h1 id="head">Agenda reminders</h1>
   <p id="text" role="status"></p>
-  <label id="codeBox" hidden>Link or code<input id="code" autocomplete="off"></label>
+  <label id="codeBox" hidden>Link<input id="code" autocomplete="off"></label>
   <button id="go" hidden>Allow reminders</button>
 </main>
 <script>
@@ -35,11 +35,12 @@ const VAPID='BJIBC7i3B0dBIgycvKV2xVrcO4qip2C4gp7ALtwM9EaXDzmwIUYN1hoft9HGsZ4BT_P
 const $=id=>document.getElementById(id);
 const say=(h,t)=>{$('head').textContent=h;$('text').textContent=t};
 const bytes=s=>Uint8Array.from(atob((s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
-const find=s=>(s.match(/(?:^|k=)([0-9a-f]{48})(?![0-9a-f])/)||[])[1]||'';
-let link={key:'',here:false};
+// The link holds two keys. "k" goes to the server. "s" decrypts the reminders and stays on this device.
+const find=s=>{const k=s.match(/k=([0-9a-f]{48})(?![0-9a-f])/),x=s.match(/s=([0-9a-f]{64})(?![0-9a-f])/);return k&&x?{key:k[1],secret:x[1]}:null};
+let link={key:'',secret:'',here:false};
 try{link=JSON.parse(localStorage.getItem('agenda-alerts.link'))||link}catch(_){}
 const fromUrl=find(location.hash);
-if(fromUrl)link={key:fromUrl,here:/[&#]here=1/.test(location.hash)||(link.key===fromUrl&&link.here)};
+if(fromUrl)link={...fromUrl,here:/[&#]here=1/.test(location.hash)||(link.key===fromUrl.key&&link.here)};
 const ios=/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 const installed=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
 
@@ -52,7 +53,7 @@ async function connect(){
   const w=reg.installing||reg.waiting;
   if(!reg.active&&w)await new Promise((ok,no)=>w.addEventListener('statechange',()=>{if(w.state==='activated')ok();if(w.state==='redundant')no(new Error('The page did not start correctly.'))}));
   const sub=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(VAPID)});
-  const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'subscribe',...link,subscription:sub.toJSON()})});
+  const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'subscribe',key:link.key,here:link.here,subscription:sub.toJSON()})});
   if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||'The server did not answer.');
 }
 async function run(){
@@ -63,7 +64,7 @@ async function run(){
   $('go').disabled=false;
 }
 $('go').onclick=async()=>{
-  if(!link.key){link.key=find($('code').value.trim());if(!link.key)return say('Agenda reminders','This code is not correct. Copy the link from Settings in your agenda, and paste it here.')}
+  if(!link.key){const f=find($('code').value);if(f)link={...link,...f};else return say('Agenda reminders','This link is not correct. Copy the link from Settings in your agenda, and paste it here.')}
   const p=await Notification.requestPermission();
   if(p!=='granted')return say('Notifications are blocked','Allow notifications for this page in the site settings of the browser. Then try again.');
   run();
