@@ -18,6 +18,7 @@ h1{font-size:1.35rem;margin-bottom:12px}p{margin-bottom:16px;color:var(--soft)}
 button,input{font:inherit;border-radius:8px;padding:10px 16px}
 button{border:0;background:var(--mark);color:var(--on);font-weight:600;cursor:pointer}
 input{width:100%;border:1px solid var(--line);background:transparent;color:var(--ink);margin:4px 0 16px}
+ul{list-style:none;padding:0;margin-top:36px}li{border-top:1px solid var(--line);padding:10px 0}li small{display:block;color:var(--soft)}
 :focus-visible{outline:2px solid var(--mark);outline-offset:2px}
 </style>
 </head>
@@ -27,9 +28,20 @@ input{width:100%;border:1px solid var(--line);background:transparent;color:var(-
   <p id="text" role="status"></p>
   <label id="codeBox" hidden>Link<input id="code" autocomplete="off"></label>
   <button id="go" hidden>Allow reminders</button>
+  <button id="install" hidden>Install as an app</button>
+  <ul id="recent" aria-label="Recent reminders"></ul>
 </main>
 <script>
 'use strict';
+// IndexedDB, not Cache Storage: a 168 Hours update deletes all caches of this site.
+const idb = f => new Promise((ok, no) => {
+  const o = indexedDB.open('agenda-alerts', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('kv');
+  o.onerror = () => no(o.error);
+  o.onsuccess = () => { const q = f(o.result.transaction('kv', 'readwrite').objectStore('kv')); q.onsuccess = () => { ok(q.result); o.result.close(); }; q.onerror = () => { no(q.error); o.result.close(); }; };
+});
+const store = (name, v) => idb(s => s.put(v, name));
+const load = name => idb(s => s.get(name));
 const api=()=>'https://'+link.project+'.supabase.co/functions/v1/agenda-push';
 const $=id=>document.getElementById(id);
 const say=(h,t)=>{$('head').textContent=h;$('text').textContent=t};
@@ -48,28 +60,53 @@ async function call(b){
   if(!r.ok)throw new Error(j.error||'The server did not answer.');
   return j;
 }
+const HALFDAY=12*36e5, KEEP='agenda-alerts.link', FRESH='agenda-alerts.refreshed';
+const renew=/[&#]new=1/.test(location.hash);
+// Connect, or repair the connection. This runs each time the page opens, as in 168 Hours.
 async function connect(){
-  const vapid=(await call({action:'setup'})).publicKey;
-  localStorage.setItem('agenda-alerts.link',JSON.stringify(link));
-  await (await caches.open('agenda-alerts')).put('link',new Response(JSON.stringify({...link,api:api(),vapid})));
-  await navigator.serviceWorker.register('sw.js');
+  const vapid=(await call({action:'setup'})).publicKey, before=await load('link').catch(()=>null)||{};
+  localStorage.setItem(KEEP,JSON.stringify(link));
+  const reg=await navigator.serviceWorker.register('sw.js');
+  await reg.update().catch(()=>{});
   // .ready can return the 168 Hours worker of the parent folder, so wait for this one.
-  const reg=await navigator.serviceWorker.getRegistration('./');
   const w=reg.installing||reg.waiting;
-  if(!reg.active&&w)await new Promise((ok,no)=>w.addEventListener('statechange',()=>{if(w.state==='activated')ok();if(w.state==='redundant')no(new Error('The page did not start correctly.'))}));
+  if(w)await new Promise((ok,no)=>{const look=()=>{if(w.state==='activated')ok();if(w.state==='redundant')reg.active?ok():no(new Error('The page did not start correctly.'))};w.addEventListener('statechange',look);look()});
   let sub=await reg.pushManager.getSubscription();
-  const old=sub?.options?.applicationServerKey;
-  if(old&&String(new Uint8Array(old))!==String(bytes(vapid))){await sub.unsubscribe();sub=null} // from a different server
-  sub??=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(vapid)});
-  await call({action:'subscribe',key:link.key,here:link.here,subscription:sub.toJSON()});
+  const key=sub?.options?.applicationServerKey, age=Date.now()-(+localStorage.getItem(FRESH)||0);
+  const other=key&&String(new Uint8Array(key))!==String(bytes(vapid)); // from a different server
+  let old=before.endpoint;
+  // Push subscriptions can stop without a message. Replace one that is older than 12 hours.
+  if(sub&&(other||age>HALFDAY||(renew&&age>6e4))){old=sub.endpoint;await sub.unsubscribe().catch(()=>{});sub=null}
+  if(!sub){sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes(vapid)});localStorage.setItem(FRESH,Date.now())}
+  const j=sub.toJSON();
+  await store('link',{...link,api:api(),vapid,endpoint:j.endpoint});
+  await call({action:'subscribe',key:link.key,here:link.here,subscription:j,...(old&&old!==j.endpoint&&{old})});
 }
-async function run(){
-  $('go').disabled=true;say('Please wait','The browser connects to the reminder server.');
+async function run(quiet){
+  if(!quiet){$('go').disabled=true;say('Please wait','The browser connects to the reminder server.')}
   try{await connect();$('go').hidden=$('codeBox').hidden=true;
-    say('Reminders are on',link.here?'You can close this tab. Go back to your agenda.':'This device now gets the reminders from your agenda. You can close this page.')}
-  catch(e){say('Reminders are not on',e.message+' Try again.');$('go').hidden=false}
+    say('Reminders are on',link.here?'You can close this tab. Go back to your agenda.':'This device now gets the reminders from your agenda. You can close this page.');
+    if(renew&&!quiet)setTimeout(()=>window.close(),2500)}
+  catch(e){if(!quiet||navigator.onLine){say('Reminders are not on',e.message+' Try again.');$('go').hidden=false}}
   $('go').disabled=false;
 }
+async function recent(){
+  const list=await load('recent').catch(()=>null)||[];
+  $('recent').replaceChildren(...list.map(r=>{const li=document.createElement('li'),s=document.createElement('small');s.textContent=r.body;li.append(r.title,s);return li}));
+}
+recent();
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.addEventListener('message',e=>{if(e.data?.type==='reminder')recent()});
+  const had=!!navigator.serviceWorker.controller;let once=false; // a new version: load the page again
+  navigator.serviceWorker.addEventListener('controllerchange',()=>{if(had&&!once&&!$('go').disabled){once=true;location.reload()}});
+}
+// If this page stays open, examine the connection when it becomes visible, when the network returns, and each hour.
+let looked=Date.now();
+const again=()=>{recent();navigator.clearAppBadge?.().catch(()=>{});if(!document.hidden&&link.key&&Notification.permission==='granted'&&Date.now()-looked>3e5){looked=Date.now();run(true)}};
+document.addEventListener('visibilitychange',again);addEventListener('online',again);setInterval(again,36e5);
+let prompt_=null;
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();prompt_=e;$('install').hidden=false});
+$('install').onclick=()=>{prompt_.prompt();$('install').hidden=true};
 $('go').onclick=async()=>{
   if(!link.key){const f=find($('code').value);if(f)link={...link,...f};else return say('Agenda reminders','This link is not correct. Copy the link from Settings in your agenda, and paste it here.')}
   const p=await Notification.requestPermission();
